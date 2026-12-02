@@ -18,10 +18,15 @@ def _safe_resolve(raw_path: str) -> pathlib.Path | None:
     if not text:
         return None
     if URI_SCHEME_RE.match(text):
-        parsed = urllib.parse.urlparse(text)
+        try:
+            parsed = urllib.parse.urlparse(text)
+        except ValueError:
+            return None
         if parsed.scheme.lower() != "file" or parsed.netloc.lower() not in ("", "localhost"):
             return None
         text = urllib.parse.unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[a-zA-Z]:", text):
+            text = text[1:]
         if not text:
             return None
     try:
@@ -220,7 +225,9 @@ def main() -> None:
         out = {
             "injectSteps": [
                 {
-                    "ephemeralMessage": anchor_text,
+                    "systemMessage": {
+                        "systemMessage": anchor_text,
+                    }
                 }
             ]
         }

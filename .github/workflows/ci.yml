@@ -25,6 +25,10 @@ jobs:
         run: |
           python3 evals/run_eval.py
 
+      - name: Verify Bundled Hooks, Subagents & Breaker Gate
+        run: |
+          python3 evals/test_hooks.py
+
       - name: Verify Portable Installer & Cross-Harness Hook Contracts
         run: |
           python3 - <<'PY'
@@ -54,7 +58,7 @@ jobs:
 
               # 1. Antigravity PreInvocation contract
               r_agy = subprocess.run(agy_cmd, shell=True, cwd=my_app, input="{}", capture_output=True, text=True, check=True)
-              msg_agy = json.loads(r_agy.stdout)["injectSteps"][0]["ephemeralMessage"]
+              msg_agy = json.loads(r_agy.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
               assert "MANDATORY RECENCY ANCHOR" in msg_agy
               assert "Mandatory 5-Step Engineering Sequence" in msg_agy
 
@@ -75,7 +79,7 @@ jobs:
               )
               sub_in = json.dumps({"cwd": str(sub_repo), "workspacePaths": [str(my_app)]})
               r_sub = subprocess.run(agy_cmd, shell=True, cwd=my_app / ".agents", input=sub_in, capture_output=True, text=True, check=True)
-              msg_sub = json.loads(r_sub.stdout)["injectSteps"][0]["ephemeralMessage"]
+              msg_sub = json.loads(r_sub.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
               assert "Mandatory 5-Step Engineering Sequence" in msg_sub
               assert "Sub Repo Rules" not in msg_sub
 
@@ -86,7 +90,7 @@ jobs:
               (ext_repo / "GEMINI.md").write_text(stub_text, encoding="utf-8")
               ext_in = json.dumps({"cwd": str(ext_repo), "workspacePaths": [str(my_app)]})
               r_ext = subprocess.run(agy_cmd, shell=True, cwd=my_app / ".agents", input=ext_in, capture_output=True, text=True, check=True)
-              msg_ext = json.loads(r_ext.stdout)["injectSteps"][0]["ephemeralMessage"]
+              msg_ext = json.loads(r_ext.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
               assert "Mandatory 5-Step Engineering Sequence" in msg_ext
               assert "Stub" not in msg_ext
 
@@ -107,7 +111,7 @@ jobs:
                   text=True,
                   check=True,
               )
-              msg_cws = json.loads(r_cws.stdout)["injectSteps"][0]["ephemeralMessage"]
+              msg_cws = json.loads(r_cws.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
               assert "Reglas Principales" in msg_cws
               assert "Stub" not in msg_cws
 
@@ -116,7 +120,7 @@ jobs:
               (claude_stub / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
               cstub_in = json.dumps({"cwd": str(claude_stub), "workspacePaths": [str(my_app)]})
               r_cstub = subprocess.run(agy_cmd, shell=True, cwd=my_app / ".agents", input=cstub_in, capture_output=True, text=True, check=True)
-              msg_cstub = json.loads(r_cstub.stdout)["injectSteps"][0]["ephemeralMessage"]
+              msg_cstub = json.loads(r_cstub.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
               assert "Mandatory 5-Step Engineering Sequence" in msg_cstub
 
               # 5. Multi-root and fallback workspacePaths
@@ -130,7 +134,7 @@ jobs:
                   {"workspacePaths": [str(my_app), str(unrelated)]},
               ]:
                   r_fb = subprocess.run(agy_cmd, shell=True, cwd=my_app / ".agents", input=json.dumps(ws_payload), capture_output=True, text=True, check=True)
-                  assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_fb.stdout)["injectSteps"][0]["ephemeralMessage"]
+                  assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_fb.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
 
               # 6. file:// URI edge cases (empty file://, file://localhost + percent-encoded space)
               space_dir = my_app / "space dir"
@@ -144,7 +148,7 @@ jobs:
                   text=True,
                   check=True,
               )
-              assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_empty_uri.stdout)["injectSteps"][0]["ephemeralMessage"]
+              assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_empty_uri.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
 
               localhost_uri = f"file://localhost{urllib.parse.quote(str(space_dir.resolve()))}"
               r_uri = subprocess.run(
@@ -156,19 +160,19 @@ jobs:
                   text=True,
                   check=True,
               )
-              assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_uri.stdout)["injectSteps"][0]["ephemeralMessage"]
+              assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_uri.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
 
               # 7. Directory literally named AGENTS.md does not crash
               dir_trap = my_app / "dir-trap"
               (dir_trap / "AGENTS.md").mkdir(parents=True)
               trap_in = json.dumps({"cwd": str(dir_trap), "workspacePaths": [str(my_app)]})
               r_trap = subprocess.run(agy_cmd, shell=True, cwd=my_app / ".agents", input=trap_in, capture_output=True, text=True, check=True)
-              assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_trap.stdout)["injectSteps"][0]["ephemeralMessage"]
+              assert "Mandatory 5-Step Engineering Sequence" in json.loads(r_trap.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
 
               # 8. Adversarial stdin payloads
               for bad_in in ["null", "[]", "123", "{bad json", ""]:
                   r_bad = subprocess.run(agy_cmd, shell=True, cwd=my_app / ".agents", input=bad_in, capture_output=True, text=True, check=True)
-                  assert "MANDATORY RECENCY ANCHOR" in json.loads(r_bad.stdout)["injectSteps"][0]["ephemeralMessage"]
+                  assert "MANDATORY RECENCY ANCHOR" in json.loads(r_bad.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
 
               # 9. Strict isolation outside workspace (even when unrelated dir has its own AGENTS.md or non-local/non-file URI is passed)
               for iso_payload in [

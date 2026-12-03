@@ -71,6 +71,7 @@ python3 ./first-principles/evals/run_eval.py
 1. Installs [`AGENTS.md`](AGENTS.md) and relative symlinks (`CLAUDE.md`, `GEMINI.md`) in the target workspace root so Claude Code, Cursor, Gemini / Antigravity, and Codex autoload the same 16-line operational bytecode.
 2. Installs [`hooks/inject_constitution.py`](hooks/inject_constitution.py) into `.agents/inject_constitution.py` and merges relative hook entries into both `.agents/hooks.json` (`PreInvocation` for Gemini / Antigravity) and `.claude/settings.json` (`UserPromptSubmit` for Claude Code), preserving any existing hooks so the 16-line constitution stays anchored at the tail of the context window across 1,000+ step sessions and multiple compactions.
 3. Installs the cold-start [`breaker`](agents/breaker.md) subagent into `.agents/agents/breaker.md` and `.claude/agents/breaker.md`, and wires the transcript-aware [`Stop` gate](hooks/breaker_gate.py) into `.agents/breaker_gate.py` (`.agents/hooks.json` & `.claude/settings.json`), blocking stops after code edits until a subsequent Breaker pass runs and any executable `.agents/verify.sh` passes.
+4. Installs the [`PreToolUse` anti-cheating guard](hooks/anti_cheat_guard.py) into `.agents/anti_cheat_guard.py` (`.agents/hooks.json` & `.claude/settings.json`), hard-blocking `git` hook bypasses (`--no-verify` / `-n`) and force-pushes to `main`/`master`, and escalating new test-skip/ignore markers for human approval.
 
 ### Model Thinking Budget (`Medium` Effort Required)
 

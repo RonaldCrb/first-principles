@@ -5,7 +5,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 TARGET_WORKSPACE="${1:-$(pwd)}"
 TARGET_WORKSPACE="$(cd "$TARGET_WORKSPACE" && pwd -P)"
 
-chmod +x "$REPO_DIR/hooks/inject_constitution.py" "$REPO_DIR/hooks/breaker_gate.py" "$REPO_DIR/evals/run_eval.py"
+chmod +x "$REPO_DIR/hooks/inject_constitution.py" "$REPO_DIR/hooks/breaker_gate.py" "$REPO_DIR/hooks/anti_cheat_guard.py" "$REPO_DIR/evals/run_eval.py"
 
 mkdir -p "$TARGET_WORKSPACE/.agents/agents" "$TARGET_WORKSPACE/.claude/agents"
 
@@ -38,6 +38,7 @@ if [ "$TARGET_WORKSPACE" = "$REPO_DIR" ]; then
   atomic_ln "AGENTS.md" "$TARGET_WORKSPACE/GEMINI.md"
   atomic_ln "../hooks/inject_constitution.py" "$TARGET_WORKSPACE/.agents/inject_constitution.py"
   atomic_ln "../hooks/breaker_gate.py" "$TARGET_WORKSPACE/.agents/breaker_gate.py"
+  atomic_ln "../hooks/anti_cheat_guard.py" "$TARGET_WORKSPACE/.agents/anti_cheat_guard.py"
   atomic_ln "../../agents/breaker.md" "$TARGET_WORKSPACE/.agents/agents/breaker.md"
 elif [[ "$REPO_DIR" == "$TARGET_WORKSPACE/"* ]]; then
   # first-principles lives as a subdirectory inside TARGET_WORKSPACE (e.g., multi-repo workspace)
@@ -47,6 +48,7 @@ elif [[ "$REPO_DIR" == "$TARGET_WORKSPACE/"* ]]; then
   done
   atomic_ln "../$REL_REPO/hooks/inject_constitution.py" "$TARGET_WORKSPACE/.agents/inject_constitution.py"
   atomic_ln "../$REL_REPO/hooks/breaker_gate.py" "$TARGET_WORKSPACE/.agents/breaker_gate.py"
+  atomic_ln "../$REL_REPO/hooks/anti_cheat_guard.py" "$TARGET_WORKSPACE/.agents/anti_cheat_guard.py"
   atomic_ln "../../$REL_REPO/agents/breaker.md" "$TARGET_WORKSPACE/.agents/agents/breaker.md"
 else
   # Installed from an external clone (e.g., /tmp/first-principles) into a standalone project
@@ -56,6 +58,7 @@ else
   atomic_ln "AGENTS.md" "$TARGET_WORKSPACE/GEMINI.md"
   atomic_cp "$REPO_DIR/hooks/inject_constitution.py" "$TARGET_WORKSPACE/.agents/inject_constitution.py" 1
   atomic_cp "$REPO_DIR/hooks/breaker_gate.py" "$TARGET_WORKSPACE/.agents/breaker_gate.py" 1
+  atomic_cp "$REPO_DIR/hooks/anti_cheat_guard.py" "$TARGET_WORKSPACE/.agents/anti_cheat_guard.py" 1
   atomic_cp "$REPO_DIR/agents/breaker.md" "$TARGET_WORKSPACE/.agents/agents/breaker.md"
 fi
 
@@ -74,6 +77,7 @@ import tempfile
 
 HOOK_CMD = "[ -f .agents/inject_constitution.py ] && python3 .agents/inject_constitution.py || python3 ./inject_constitution.py"
 BREAKER_CMD = "[ -f .agents/breaker_gate.py ] && python3 .agents/breaker_gate.py || python3 ./breaker_gate.py"
+ANTI_CHEAT_CMD = "[ -f .agents/anti_cheat_guard.py ] && python3 .agents/anti_cheat_guard.py || python3 ./anti_cheat_guard.py"
 
 
 def atomic_write(path: pathlib.Path, content: str) -> None:
@@ -122,6 +126,21 @@ agy_data["constitution-breaker-gate"] = {
         }
     ],
 }
+agy_data["constitution-anti-cheat-guard"] = {
+    "enabled": True,
+    "PreToolUse": [
+        {
+            "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": ANTI_CHEAT_CMD,
+                    "timeout": 5,
+                }
+            ],
+        }
+    ],
+}
 atomic_write(agy_path, json.dumps(agy_data, indent=2) + "\n")
 
 # 2. Claude Code (.claude/settings.json)
@@ -156,6 +175,17 @@ stop_entry = {"hooks": [{"type": "command", "command": BREAKER_CMD}]}
 if not any(BREAKER_CMD in json.dumps(item) for item in stop_list):
     stop_list.append(stop_entry)
 
+pre_list = hooks_obj.get("PreToolUse")
+if not isinstance(pre_list, list):
+    pre_list = []
+    hooks_obj["PreToolUse"] = pre_list
+pre_entry = {
+    "matcher": "Bash|Edit|Write|MultiEdit",
+    "hooks": [{"type": "command", "command": ANTI_CHEAT_CMD}],
+}
+if not any(ANTI_CHEAT_CMD in json.dumps(item) for item in pre_list):
+    pre_list.append(pre_entry)
+
 atomic_write(claude_path, json.dumps(claude_data, indent=2) + "\n")
 
 # 3. Claude Code subagent (.claude/agents/breaker.md)
@@ -188,5 +218,6 @@ echo "Installed First Principles into: $TARGET_WORKSPACE"
 echo "  - Rules configured: AGENTS.md, CLAUDE.md, GEMINI.md (portable relative links/files)"
 echo "  - Recency hooks configured: .agents/hooks.json & .claude/settings.json -> .agents/inject_constitution.py"
 echo "  - Breaker subagent & Stop gate configured: .agents/agents/breaker.md, .claude/agents/breaker.md, .agents/breaker_gate.py"
+echo "  - PreToolUse anti-cheat guard configured: .agents/anti_cheat_guard.py (blocks git gate bypasses & main force-pushes; escalates test skips)"
 echo "  - Optional project check: create executable .agents/verify.sh to enforce local tests on Stop"
 echo "  - Next: Set your model thinking budget / effort to Medium (20%)."

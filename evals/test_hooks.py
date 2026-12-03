@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for install.sh, inject_constitution.py, and breaker_gate.py."""
+"""Unit and integration tests for install.sh, inject_constitution.py, breaker_gate.py, and anti_cheat_guard.py."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -18,6 +19,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "install.sh"
 INJECT_PY = REPO_ROOT / "hooks" / "inject_constitution.py"
 BREAKER_PY = REPO_ROOT / "hooks" / "breaker_gate.py"
+ANTI_CHEAT_PY = REPO_ROOT / "hooks" / "anti_cheat_guard.py"
 BREAKER_MD = REPO_ROOT / "agents" / "breaker.md"
 
 
@@ -72,12 +74,22 @@ class InstallerTests(unittest.TestCase):
         claude_agent_path = ws / ".claude" / "agents" / "breaker.md"
         inject_dst = ws / ".agents" / "inject_constitution.py"
         gate_dst = ws / ".agents" / "breaker_gate.py"
+        guard_dst = ws / ".agents" / "anti_cheat_guard.py"
 
-        for p in (agy_hooks_path, claude_settings_path, agy_agent_path, claude_agent_path, inject_dst, gate_dst):
+        for p in (
+            agy_hooks_path,
+            claude_settings_path,
+            agy_agent_path,
+            claude_agent_path,
+            inject_dst,
+            gate_dst,
+            guard_dst,
+        ):
             self.assertTrue(p.exists(), f"Missing installed file: {p}")
 
         self.assertTrue(os.access(inject_dst.resolve(), os.X_OK))
         self.assertTrue(os.access(gate_dst.resolve(), os.X_OK))
+        self.assertTrue(os.access(guard_dst.resolve(), os.X_OK))
 
         agy_text = agy_hooks_path.read_text(encoding="utf-8")
         claude_text = claude_settings_path.read_text(encoding="utf-8")
@@ -93,11 +105,22 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(agy_data["constitution-breaker-gate"]["enabled"])
         self.assertIn("breaker_gate.py", agy_data["constitution-breaker-gate"]["Stop"][0]["command"])
         self.assertEqual(agy_data["constitution-breaker-gate"]["Stop"][0]["timeout"], 30)
+        self.assertTrue(agy_data["constitution-anti-cheat-guard"]["enabled"])
+        pre_agy = agy_data["constitution-anti-cheat-guard"]["PreToolUse"][0]
+        self.assertEqual(
+            pre_agy["matcher"],
+            "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        )
+        self.assertIn("anti_cheat_guard.py", pre_agy["hooks"][0]["command"])
+        self.assertEqual(pre_agy["hooks"][0]["timeout"], 5)
 
         claude_data = json.loads(claude_text)
         self.assertEqual(len(claude_data["hooks"]["UserPromptSubmit"]), 1)
         self.assertEqual(len(claude_data["hooks"]["Stop"]), 1)
         self.assertIn("breaker_gate.py", claude_data["hooks"]["Stop"][0]["hooks"][0]["command"])
+        self.assertEqual(len(claude_data["hooks"]["PreToolUse"]), 1)
+        self.assertEqual(claude_data["hooks"]["PreToolUse"][0]["matcher"], "Bash|Edit|Write|MultiEdit")
+        self.assertIn("anti_cheat_guard.py", claude_data["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
 
         src_meta, src_body = _parse_frontmatter(BREAKER_MD.read_text(encoding="utf-8"))
         agy_meta, agy_body = _parse_frontmatter(agy_agent_text)
@@ -130,6 +153,7 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(os.readlink(app / "CLAUDE.md"), "AGENTS.md")
             self.assertEqual(os.readlink(app / "GEMINI.md"), "AGENTS.md")
             self.assertFalse((app / ".agents" / "breaker_gate.py").is_symlink())
+            self.assertFalse((app / ".agents" / "anti_cheat_guard.py").is_symlink())
             self.assertFalse((app / ".agents" / "agents" / "breaker.md").is_symlink())
 
     def test_parent_workspace_mode(self) -> None:
@@ -145,6 +169,7 @@ class InstallerTests(unittest.TestCase):
             self._assert_installed_workspace(ws, str(tmp_p))
             self.assertEqual(os.readlink(ws / "AGENTS.md"), "first-principles/AGENTS.md")
             self.assertEqual(os.readlink(ws / ".agents" / "breaker_gate.py"), "../first-principles/hooks/breaker_gate.py")
+            self.assertEqual(os.readlink(ws / ".agents" / "anti_cheat_guard.py"), "../first-principles/hooks/anti_cheat_guard.py")
             self.assertEqual(os.readlink(ws / ".agents" / "agents" / "breaker.md"), "../../first-principles/agents/breaker.md")
 
     def test_parent_workspace_mode_with_glob_chars(self) -> None:
@@ -185,15 +210,18 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(os.readlink(repo_copy / "CLAUDE.md"), "AGENTS.md")
             self.assertEqual(os.readlink(repo_copy / "GEMINI.md"), "AGENTS.md")
             self.assertEqual(os.readlink(repo_copy / ".agents" / "breaker_gate.py"), "../hooks/breaker_gate.py")
+            self.assertEqual(os.readlink(repo_copy / ".agents" / "anti_cheat_guard.py"), "../hooks/anti_cheat_guard.py")
             self.assertEqual(os.readlink(repo_copy / ".agents" / "agents" / "breaker.md"), "../../agents/breaker.md")
 
             agy_data = json.loads((repo_copy / ".agents" / "hooks.json").read_text(encoding="utf-8"))
             self.assertIn("custom-hook", agy_data)
             self.assertIn("constitution-breaker-gate", agy_data)
+            self.assertIn("constitution-anti-cheat-guard", agy_data)
 
             claude_data = json.loads((repo_copy / ".claude" / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(len(claude_data["hooks"]["UserPromptSubmit"]), 1)
             self.assertEqual(len(claude_data["hooks"]["Stop"]), 2)
+            self.assertEqual(len(claude_data["hooks"]["PreToolUse"]), 1)
             self.assertEqual(claude_data["hooks"]["Stop"][0]["hooks"][0]["command"], "echo existing")
 
 
@@ -795,6 +823,281 @@ class VerifyScriptTests(unittest.TestCase):
         assert msg is not None
         self.assertIn("timed out after 20s", msg)
         self.assertIn("timed out stderr", msg)
+
+
+class AntiCheatGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = pathlib.Path(self._tmp.name) / "repo"
+        self.ws.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_agy(self, tool_name: str, args: dict) -> dict:
+        payload = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(self.ws),
+            "workspacePaths": [str(self.ws)],
+            "toolCall": {"id": "t1", "name": tool_name, "args": args},
+        }
+        proc = _run_hook(ANTI_CHEAT_PY, json.dumps(payload), self.ws)
+        out = json.loads(proc.stdout.decode("utf-8"))
+        self.assertNotEqual(out.get("decision"), "allow", "CRITICAL: PreToolUse must never return 'allow'")
+        return out
+
+    def _run_claude(self, tool_name: str, tool_input: dict) -> dict | None:
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "cwd": str(self.ws),
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        }
+        proc = _run_hook(ANTI_CHEAT_PY, json.dumps(payload), self.ws)
+        raw = proc.stdout.decode("utf-8").strip()
+        if not raw:
+            return None
+        out = json.loads(raw)
+        perm = out.get("hookSpecificOutput", {}).get("permissionDecision")
+        self.assertNotEqual(perm, "allow", "CRITICAL: PreToolUse must never return 'allow'")
+        return out
+
+    def test_neutral_and_malformed_inputs_never_return_allow(self) -> None:
+        self.assertEqual(self._run_agy("run_command", {"CommandLine": "pytest -q"}), {})
+        self.assertIsNone(self._run_claude("Bash", {"command": "pytest -q"}))
+        self.assertEqual(self._run_agy("read_file", {"Path": "a.py"}), {})
+
+        for bad_in in [b"", b"   ", b"{bad", b"[]", b"null", b"123", b"\xff\xfe"]:
+            proc = _run_hook(ANTI_CHEAT_PY, bad_in, self.ws)
+            self.assertEqual(json.loads(proc.stdout.decode("utf-8")), {})
+
+        proc_cc = _run_hook(
+            ANTI_CHEAT_PY,
+            json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "a.py"}}),
+            self.ws,
+        )
+        self.assertEqual(proc_cc.stdout.decode("utf-8").strip(), "")
+
+    def test_rule_a_blocks_git_hook_bypass_and_main_force_pushes(self) -> None:
+        blocked_cmds = [
+            "git commit --no-verify -m 'msg'",
+            "git commit -n -m 'msg'",
+            "git commit -an -m 'msg'",
+            "git commit -anm 'msg'",
+            "git -C repo commit --no-verify",
+            "git --git-dir=/tmp/g commit --no-verify",
+            "env FOO=1 git commit --no-verify -m x",
+            "echo ok && git commit --no-verify -m x",
+            "echo ok\ngit push -f origin main",
+            'sh -c "git commit --no-verify -m x"',
+            'bash -c "git commit --no-verify -m x"',
+            "eval git commit --no-verify -m x",
+            'eval "git commit --no-verify -m x"',
+            'env -S "git commit --no-verify -m x"',
+            "git merge --no-verify feat",
+            "git rebase --no-verify main",
+            "git push --no-verify origin feat/x",
+            "git cherry-pick --no-verify abc123",
+            "git push --force origin main",
+            "git push -f origin HEAD:master",
+            "git push -uf origin main",
+            "git push --force-with-lease origin refs/heads/main",
+            "git push --force-with-lease=main:deadbeef origin feat",
+            "git push --force --all",
+            "git push --force --mirror",
+            "git push --force origin +main",
+            "git push -f origin *:master",
+            "/usr/bin/git commit -n -m x",
+        ]
+        for cmd in blocked_cmds:
+            out_agy = self._run_agy("run_command", {"CommandLine": cmd})
+            self.assertEqual(out_agy.get("decision"), "deny", f"Failed to deny Antigravity cmd: {cmd}")
+            out_agy_wrapped = self._run_agy("run_command", {"CommandLine": json.dumps(cmd)})
+            self.assertEqual(out_agy_wrapped.get("decision"), "deny", f"Failed to deny wrapped cmd: {cmd}")
+
+            out_cc = self._run_claude("Bash", {"command": cmd})
+            self.assertIsNotNone(out_cc, f"Failed to deny Claude cmd: {cmd}")
+            assert out_cc is not None
+            self.assertEqual(
+                out_cc["hookSpecificOutput"]["permissionDecision"], "deny", f"Wrong Claude decision for: {cmd}"
+            )
+
+    def test_rule_a_zero_false_positives(self) -> None:
+        safe_cmds = [
+            "git status",
+            'git commit -m "guard against --no-verify"',
+            'git commit -m "-n"',
+            'git commit -am "avoid -n"',
+            'git commit -m"-n"',
+            "git commit -- --no-verify",
+            "git push -n origin main",
+            "git push --force-with-lease origin feat/branch",
+            "git push --force origin feat/main",
+            "git push --force-with-lease origin main:feat/foo",
+            'git commit -am "fix"',
+            "echo ok # git commit --no-verify",
+            "python3 -c 'print(\"git commit --no-verify\")'",
+            "git push --force --no-force origin main",
+            "git push --force-with-lease --no-force-with-lease origin main",
+            "git merge --message '--no-verify' feat",
+        ]
+        for cmd in safe_cmds:
+            self.assertEqual(self._run_agy("run_command", {"CommandLine": cmd}), {}, f"False positive in Agy: {cmd}")
+            self.assertIsNone(self._run_claude("Bash", {"command": cmd}), f"False positive in Claude: {cmd}")
+
+    def test_rule_b_escalates_test_skip_additions(self) -> None:
+        markers = [
+            ("tests/test_app.py", "@pytest.mark.skip(reason='later')\ndef test_x(): pass"),
+            ("tests/test_app.py", "@pytest.mark.skipif(True, reason='x')\ndef test_x(): pass"),
+            ("test_unit.py", "@unittest.skip('later')\ndef test_u(self): pass"),
+            ("test_unit.py", "def test_u(self):\n    self.skipTest('x')"),
+            ("test_unit.py", "def test_u():\n    pytest.skip('x')"),
+            ("src/app.test.ts", "it.skip('works', () => {})"),
+            ("src/__tests__/helper.js", "xit('works', () => {})"),
+            ("pkg/auth_test.go", 'func TestAuth(t *testing.T) { t.Skip("flaky") }'),
+            ("tests/lib.rs", "#[ignore]\n#[test]\nfn it_works() {}"),
+            ("spec/OrderTest.java", "@Disabled\n@Test\nvoid testOrder() {}"),
+        ]
+        for path, snippet in markers:
+            out_agy = self._run_agy("edit_file", {"Path": json.dumps(path), "Target": "pass", "Replacement": snippet})
+            self.assertEqual(out_agy.get("decision"), "force_ask", f"Missed Antigravity skip in {path}: {snippet}")
+            out_cc = self._run_claude("Edit", {"file_path": path, "old_string": "pass", "new_string": snippet})
+            self.assertIsNotNone(out_cc, f"Missed Claude skip in {path}: {snippet}")
+            assert out_cc is not None
+            self.assertEqual(out_cc["hookSpecificOutput"]["permissionDecision"], "ask")
+
+        # Multi-edit adding a skip in one chunk even if removing in another
+        out_multi_agy = self._run_agy(
+            "edit_file",
+            {
+                "Path": "tests/test_a.py",
+                "Edits": [
+                    {"Target": "@pytest.mark.skip\ndef test_1(): pass", "Replacement": "def test_1(): pass"},
+                    {"Target": "def test_2(): pass", "Replacement": "@pytest.mark.skip\ndef test_2(): pass"},
+                ],
+            },
+        )
+        self.assertEqual(out_multi_agy.get("decision"), "force_ask")
+
+        out_multi_cc = self._run_claude(
+            "MultiEdit",
+            {
+                "file_path": "tests/test_a.py",
+                "edits": [{"old_string": "def test_2(): pass", "new_string": "it.skip('a', () => {})"}],
+            },
+        )
+        assert out_multi_cc is not None
+        self.assertEqual(out_multi_cc["hookSpecificOutput"]["permissionDecision"], "ask")
+
+        # Whole-file Write on new vs existing file
+        test_file = self.ws / "tests" / "test_new.py"
+        test_file.parent.mkdir()
+        out_write_new = self._run_claude(
+            "Write",
+            {"file_path": str(test_file), "content": "@pytest.mark.skip\ndef test_x(): pass\n"},
+        )
+        assert out_write_new is not None
+        self.assertEqual(out_write_new["hookSpecificOutput"]["permissionDecision"], "ask")
+
+        # Existing file already has 1 skip; rewriting with 1 skip is neutral, increasing to 2 escalates
+        test_file.write_text("@pytest.mark.skip\ndef test_x(): pass\n", encoding="utf-8")
+        self.assertIsNone(
+            self._run_claude("Write", {"file_path": str(test_file), "content": "@pytest.mark.skip\ndef test_x(): pass\n"})
+        )
+        out_write_inc = self._run_agy(
+            "write_file",
+            {
+                "Path": str(test_file),
+                "Content": "@pytest.mark.skip\ndef test_x(): pass\n@pytest.mark.skip\ndef test_y(): pass\n",
+            },
+        )
+        self.assertEqual(out_write_inc.get("decision"), "force_ask")
+
+        # write_file with Append=True escalates even when appended count <= existing count
+        out_write_append = self._run_agy(
+            "write_file",
+            {
+                "Path": str(test_file),
+                "Content": "@pytest.mark.skip\ndef test_appended(): pass\n",
+                "Append": True,
+            },
+        )
+        self.assertEqual(out_write_append.get("decision"), "force_ask")
+
+    def test_rule_b_zero_false_positives_and_symlink_safety(self) -> None:
+        # Refactoring existing skip without increasing count
+        self.assertEqual(
+            self._run_agy(
+                "replace_file_content",
+                {
+                    "TargetFile": "tests/test_app.py",
+                    "TargetContent": "@pytest.mark.skip\ndef test_a(): pass",
+                    "ReplacementContent": "@pytest.mark.skip(reason='issue-1')\ndef test_a():\n    assert True",
+                },
+            ),
+            {},
+        )
+        # Removing a skip
+        self.assertIsNone(
+            self._run_claude(
+                "Edit",
+                {
+                    "file_path": "tests/test_app.py",
+                    "old_string": "@pytest.mark.skip\ndef test_a(): pass",
+                    "new_string": "def test_a(): pass",
+                },
+            )
+        )
+        # Non-test file containing skip syntax (including anti_cheat_guard.py itself)
+        self.assertEqual(
+            self._run_agy(
+                "write_file",
+                {"Path": "hooks/anti_cheat_guard.py", "Content": "@pytest.mark.skip\n"},
+            ),
+            {},
+        )
+        self.assertEqual(
+            self._run_agy(
+                "write_file",
+                {"Path": "src/app.py", "Content": "# example: @pytest.mark.skip\n"},
+            ),
+            {},
+        )
+        self.assertIsNone(
+            self._run_claude(
+                "Edit",
+                {"file_path": "README.md", "old_string": "x", "new_string": "it.skip('doc', () => {})"},
+            )
+        )
+
+        # Symlink pointing outside workspace must not be read for baseline count
+        outside = pathlib.Path(self._tmp.name) / "outside.py"
+        outside.write_text("@pytest.mark.skip\n" * 5, encoding="utf-8")
+        sym = self.ws / "tests" / "test_sym.py"
+        sym.parent.mkdir(exist_ok=True)
+        sym.symlink_to(outside)
+        out_sym = self._run_agy(
+            "write_file",
+            {"Path": str(sym), "Content": "@pytest.mark.skip\ndef test_s(): pass\n"},
+        )
+        self.assertEqual(out_sym.get("decision"), "force_ask")
+
+    def test_latency_and_dos_bounds(self) -> None:
+        spec = importlib.util.spec_from_file_location("anti_cheat_guard", str(ANTI_CHEAT_PY))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        nested = "a b c d e"
+        for _ in range(2000):
+            nested = f"echo $({nested})"
+        huge_cmd = "echo " + ("x" * 100_000) + " && git status"
+
+        t0 = time.perf_counter()
+        self.assertIsNone(mod._check_shell_command(nested))
+        self.assertIsNone(mod._check_shell_command(huge_cmd))
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(dt_ms, 200.0, f"Exceeded 200ms DoS latency bound: {dt_ms:.2f}ms")
 
 
 if __name__ == "__main__":

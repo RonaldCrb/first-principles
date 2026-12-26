@@ -572,6 +572,78 @@ class BreakerGateAntigravityTests(unittest.TestCase):
             self.assertEqual(resolved, FakeWinPath("C:/repo/brain/model.py"))
             self.assertFalse(mod._is_ignored_path("file:///C:/repo/brain/model.py", win_ws, None))
 
+    def test_breaker_round_cap_and_anti_gaming_invariants(self) -> None:
+        # 2 real (edit -> breaker) rounds followed by another edit allows without forcing Round 3
+        _write_jsonl(
+            self.transcript,
+            [
+                {"type": "USER_INPUT", "content": "Fix bug"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/a.py"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/b.py"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/c.py"'}}]},
+            ],
+        )
+        self.assertEqual(self._eval(), {"decision": "allow"})
+
+        # Anti-gaming: breakers before any edit do not count as completed rounds
+        _write_jsonl(
+            self.transcript,
+            [
+                {"type": "USER_INPUT", "content": "Fix bug"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/a.py"'}}]},
+            ],
+        )
+        self.assertEqual(self._eval()["decision"], "continue")
+
+        # Anti-gaming: 2 back-to-back breakers after 1 edit count as only 1 round; a second edit still blocks
+        _write_jsonl(
+            self.transcript,
+            [
+                {"type": "USER_INPUT", "content": "Fix bug"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/a.py"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/b.py"'}}]},
+            ],
+        )
+        self.assertEqual(self._eval()["decision"], "continue")
+
+        # BREAKER_MAX_ROUNDS env var respects valid "1" and safely defaults invalid values to 2
+        with mock.patch.dict(os.environ, {"BREAKER_MAX_ROUNDS": "1"}):
+            proc = subprocess.run(
+                [sys.executable, str(BREAKER_PY)],
+                cwd=str(self.ws),
+                input=json.dumps({
+                    "cwd": str(self.ws),
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(self.transcript),
+                    "terminationReason": "NO_TOOL_CALL",
+                }).encode("utf-8"),
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout.decode("utf-8")), {"decision": "allow"})
+
+        for bad_val in ("0", "-1", "11", "abc", "999999999999999", "1.5"):
+            with mock.patch.dict(os.environ, {"BREAKER_MAX_ROUNDS": bad_val}):
+                proc = subprocess.run(
+                    [sys.executable, str(BREAKER_PY)],
+                    cwd=str(self.ws),
+                    input=json.dumps({
+                        "cwd": str(self.ws),
+                        "workspacePaths": [str(self.ws)],
+                        "transcriptPath": str(self.transcript),
+                        "terminationReason": "NO_TOOL_CALL",
+                    }).encode("utf-8"),
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(proc.stdout.decode("utf-8"))["decision"], "continue", f"bad={bad_val!r}")
+
 
 class BreakerGateClaudeTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -725,6 +797,35 @@ class BreakerGateClaudeTests(unittest.TestCase):
         out = json.loads(self._eval().stdout.decode("utf-8"))
         self.assertEqual(out["decision"], "block")
 
+    def test_breaker_round_cap_and_anti_gaming_claude(self) -> None:
+        # 2 real (Edit -> Agent breaker) rounds followed by Edit allows stopping without forcing Round 3
+        _write_jsonl(
+            self.transcript,
+            [
+                {"type": "user", "message": {"role": "user", "content": "Fix bug"}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/repo/a.py"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "breaker", "description": "R1"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/repo/b.py"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "breaker", "description": "R2"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": "/repo/c.py"}}]}},
+            ],
+        )
+        self._assert_allowed(self._eval())
+
+        # Anti-gaming: 2 breakers after 1 edit count as 1 round, so second edit blocks
+        _write_jsonl(
+            self.transcript,
+            [
+                {"type": "user", "message": {"role": "user", "content": "Fix bug"}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/repo/a.py"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "breaker", "description": "R1"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Agent", "input": {"subagent_type": "breaker", "description": "Dup"}}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": "/repo/b.py"}}]}},
+            ],
+        )
+        out = json.loads(self._eval().stdout.decode("utf-8"))
+        self.assertEqual(out["decision"], "block")
+
 
 class VerifyScriptTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -823,6 +924,25 @@ class VerifyScriptTests(unittest.TestCase):
         assert msg is not None
         self.assertIn("timed out after 20s", msg)
         self.assertIn("timed out stderr", msg)
+
+    def test_verify_failure_still_blocks_at_round_cap(self) -> None:
+        verify = self.ws / ".agents" / "verify.sh"
+        verify.write_text("#!/usr/bin/env bash\necho 'VERIFY_BROKEN' >&2\nexit 1\n", encoding="utf-8")
+        verify.chmod(0o755)
+        _write_jsonl(
+            self.transcript,
+            [
+                {"type": "USER_INPUT", "content": "Edit"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/a.py"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/b.py"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": '"breaker"'}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": f'"{self.ws}/c.py"'}}]},
+            ],
+        )
+        out = self._run_gate()
+        self.assertEqual(out["decision"], "continue")
+        self.assertIn("VERIFY_BROKEN", out["reason"])
 
 
 class AntiCheatGuardTests(unittest.TestCase):

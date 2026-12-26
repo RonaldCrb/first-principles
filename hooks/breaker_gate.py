@@ -14,6 +14,8 @@ import urllib.parse
 URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]+:")
 WIN_ABS_RE = re.compile(r"^(?:[a-zA-Z]:[/\\]|\\\\)")
 BREAKER_CMD_RE = re.compile(r"(?:\b|[_-])breaker(?:\b|[_-])", re.IGNORECASE)
+DEFAULT_MAX_BREAKER_ROUNDS = 2
+MAX_ROUNDS_ENV_RE = re.compile(r"^(?:[1-9]|10)$")
 
 AGY_EDIT_TOOLS = frozenset(
     {
@@ -249,11 +251,19 @@ def _read_jsonl(raw_transcript_path: object) -> list[dict]:
     return entries
 
 
+def _resolve_max_rounds() -> int:
+    raw = os.environ.get("BREAKER_MAX_ROUNDS", "")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if MAX_ROUNDS_ENV_RE.fullmatch(text):
+        return int(text)
+    return DEFAULT_MAX_BREAKER_ROUNDS
+
+
 def _scan_antigravity_turn(
     entries: list[dict],
     workspace_root: pathlib.Path | None,
     artifact_dir: pathlib.Path | None,
-) -> tuple[list[tuple[tuple[int, int], str]], tuple[int, int] | None]:
+) -> tuple[list[tuple[tuple[int, int], str]], tuple[int, int] | None, int]:
     last_user_idx = -1
     for idx, entry in enumerate(entries):
         if entry.get("type") == "USER_INPUT":
@@ -261,6 +271,8 @@ def _scan_antigravity_turn(
 
     code_edits: list[tuple[tuple[int, int], str]] = []
     last_breaker_pos: tuple[int, int] | None = None
+    pending_edit = False
+    breaker_rounds = 0
 
     for step_pos, entry in enumerate(entries[last_user_idx + 1 :]):
         tool_calls = entry.get("tool_calls")
@@ -275,6 +287,7 @@ def _scan_antigravity_turn(
             if not isinstance(args, dict):
                 args = {}
 
+            is_breaker_call = False
             if name in AGY_EDIT_TOOLS:
                 raw_path = ""
                 for key in PATH_ARG_KEYS:
@@ -285,19 +298,26 @@ def _scan_antigravity_turn(
                             break
                 if raw_path and not _is_ignored_path(raw_path, workspace_root, artifact_dir):
                     code_edits.append((pos, raw_path))
+                    pending_edit = True
             elif name == "invoke_subagent":
                 type_name = _unwrap_arg(args.get("TypeName", "")).strip().lower()
                 role = _unwrap_arg(args.get("Role", "")).strip().lower()
                 if type_name == "breaker" or "breaker" in role:
-                    last_breaker_pos = pos
+                    is_breaker_call = True
             elif name == "run_workflow":
-                last_breaker_pos = pos
+                is_breaker_call = True
             elif name == "run_command":
                 cmd_line = _unwrap_arg(args.get("CommandLine", ""))
                 if BREAKER_CMD_RE.search(cmd_line):
-                    last_breaker_pos = pos
+                    is_breaker_call = True
 
-    return code_edits, last_breaker_pos
+            if is_breaker_call:
+                last_breaker_pos = pos
+                if pending_edit:
+                    breaker_rounds += 1
+                    pending_edit = False
+
+    return code_edits, last_breaker_pos, breaker_rounds
 
 
 def _has_meaningful_value(val: object) -> bool:
@@ -350,7 +370,7 @@ def _scan_claude_turn(
     entries: list[dict],
     workspace_root: pathlib.Path | None,
     artifact_dir: pathlib.Path | None,
-) -> tuple[list[tuple[tuple[int, int], str]], tuple[int, int] | None]:
+) -> tuple[list[tuple[tuple[int, int], str]], tuple[int, int] | None, int]:
     last_user_idx = -1
     for idx, entry in enumerate(entries):
         if _is_claude_real_user_prompt(entry):
@@ -358,6 +378,8 @@ def _scan_claude_turn(
 
     code_edits: list[tuple[tuple[int, int], str]] = []
     last_breaker_pos: tuple[int, int] | None = None
+    pending_edit = False
+    breaker_rounds = 0
 
     for step_pos, entry in enumerate(entries[last_user_idx + 1 :]):
         if entry.get("type") != "assistant":
@@ -379,6 +401,7 @@ def _scan_claude_turn(
             if not isinstance(tool_input, dict):
                 tool_input = {}
 
+            is_breaker_call = False
             if name in CLAUDE_EDIT_TOOLS:
                 raw_path = ""
                 for key in CLAUDE_PATH_KEYS:
@@ -388,17 +411,24 @@ def _scan_claude_turn(
                         break
                 if raw_path and not _is_ignored_path(raw_path, workspace_root, artifact_dir):
                     code_edits.append((pos, raw_path))
+                    pending_edit = True
             elif name in ("Agent", "Task"):
                 sub_type = str(tool_input.get("subagent_type") or "").lower()
                 desc = str(tool_input.get("description") or "").lower()
                 if "breaker" in sub_type or "breaker" in desc:
-                    last_breaker_pos = pos
+                    is_breaker_call = True
             elif name == "Bash":
                 cmd_line = str(tool_input.get("command") or "")
                 if BREAKER_CMD_RE.search(cmd_line):
-                    last_breaker_pos = pos
+                    is_breaker_call = True
 
-    return code_edits, last_breaker_pos
+            if is_breaker_call:
+                last_breaker_pos = pos
+                if pending_edit:
+                    breaker_rounds += 1
+                    pending_edit = False
+
+    return code_edits, last_breaker_pos, breaker_rounds
 
 
 def _to_text(val: str | bytes | None) -> str:
@@ -515,9 +545,9 @@ def main() -> None:
         _allow(is_claude)
 
     if is_claude:
-        code_edits, last_breaker_pos = _scan_claude_turn(entries, workspace_root, artifact_dir)
+        code_edits, last_breaker_pos, breaker_rounds = _scan_claude_turn(entries, workspace_root, artifact_dir)
     else:
-        code_edits, last_breaker_pos = _scan_antigravity_turn(entries, workspace_root, artifact_dir)
+        code_edits, last_breaker_pos, breaker_rounds = _scan_antigravity_turn(entries, workspace_root, artifact_dir)
 
     if not code_edits:
         _allow(is_claude)
@@ -525,6 +555,9 @@ def main() -> None:
     verify_failure = _run_verify_script(workspace_root)
     if verify_failure is not None:
         _block(is_claude, verify_failure)
+
+    if breaker_rounds >= _resolve_max_rounds():
+        _allow(is_claude)
 
     last_code_edit_pos = code_edits[-1][0]
     if last_breaker_pos is None or last_breaker_pos <= last_code_edit_pos:
